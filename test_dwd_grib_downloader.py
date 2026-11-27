@@ -452,6 +452,87 @@ def test_cleanup_local_grib_files_handles_oserror(monkeypatch, tmp_path, capsys)
     assert "Failed to remove" in out
 
 
+# ---------------------------------------------------------------------------
+# find_ftp_grib_files / cleanup_ftp_grib_files
+# ---------------------------------------------------------------------------
+
+def test_find_ftp_grib_files():
+    mock_ftp = MagicMock()
+    mock_ftp.nlst.return_value = ["2026110118.grib2", "2026110106.grib2", "2026110112.grib2", "other.txt"]
+    files = dgd.find_ftp_grib_files(mock_ftp)
+    assert len(files) == 3
+    assert [f[1] for f in files] == ["2026110106.grib2", "2026110112.grib2", "2026110118.grib2"]
+    assert [f[0] for f in files] == [
+        datetime(2026, 11, 1, 6),
+        datetime(2026, 11, 1, 12),
+        datetime(2026, 11, 1, 18),
+    ]
+
+
+def test_find_ftp_grib_files_handles_paths_and_duplicates():
+    mock_ftp = MagicMock()
+    mock_ftp.nlst.return_value = ["grib/2026110118.grib2", "2026110118.grib2", "grib/2026110106.grib2"]
+    files = dgd.find_ftp_grib_files(mock_ftp)
+    assert len(files) == 2
+    assert [f[1] for f in files] == ["2026110106.grib2", "2026110118.grib2"]
+
+
+def test_find_ftp_grib_files_handles_nlst_error():
+    mock_ftp = MagicMock()
+    mock_ftp.nlst.side_effect = ftplib.error_perm("550 No files found")
+    assert dgd.find_ftp_grib_files(mock_ftp) == []
+
+
+def test_cleanup_ftp_grib_files_keeps_last_10(capsys):
+    timestamps = [
+        "2026110100", "2026110103", "2026110106", "2026110109",
+        "2026110112", "2026110115", "2026110118", "2026110121",
+        "2026110200", "2026110203", "2026110206", "2026110209",
+    ]
+    mock_ftp = MagicMock()
+    mock_ftp.nlst.return_value = [f"{ts}.grib2" for ts in timestamps]
+    deleted = dgd.cleanup_ftp_grib_files(mock_ftp, keep=10)
+
+    assert deleted == ["2026110100.grib2", "2026110103.grib2"]
+    assert mock_ftp.delete.call_args_list == [
+        call("2026110100.grib2"),
+        call("2026110103.grib2"),
+    ]
+    out = capsys.readouterr().out
+    assert "Removed old remote GRIB file: 2026110100.grib2" in out
+    assert "Removed old remote GRIB file: 2026110103.grib2" in out
+
+
+def test_cleanup_ftp_grib_files_within_limit_does_nothing():
+    mock_ftp = MagicMock()
+    mock_ftp.nlst.return_value = ["2026110106.grib2", "2026110112.grib2", "2026110118.grib2"]
+    deleted = dgd.cleanup_ftp_grib_files(mock_ftp, keep=10)
+
+    assert deleted == []
+    mock_ftp.delete.assert_not_called()
+
+
+def test_cleanup_ftp_grib_files_disabled_when_zero_or_negative():
+    mock_ftp = MagicMock()
+    mock_ftp.nlst.return_value = ["2026110106.grib2", "2026110112.grib2", "2026110118.grib2"]
+    assert dgd.cleanup_ftp_grib_files(mock_ftp, keep=0) == []
+    assert dgd.cleanup_ftp_grib_files(mock_ftp, keep=-1) == []
+    mock_ftp.delete.assert_not_called()
+    mock_ftp.nlst.assert_not_called()
+
+
+def test_cleanup_ftp_grib_files_handles_delete_error(capsys):
+    mock_ftp = MagicMock()
+    mock_ftp.nlst.return_value = ["2026110100.grib2", "2026110103.grib2"]
+    mock_ftp.delete.side_effect = ftplib.error_perm("550 Permission denied")
+
+    deleted = dgd.cleanup_ftp_grib_files(mock_ftp, keep=1)
+
+    assert deleted == []
+    out = capsys.readouterr().out
+    assert "Failed to remove remote file 2026110100.grib2" in out
+
+
 def test_download_fetches_every_single_field(monkeypatch):
     fetch = MagicMock()
     monkeypatch.setattr(dgd, "_download_files_with_prefix", fetch)
@@ -673,6 +754,104 @@ class TestUpload:
         monkeypatch.chdir(tmp_path)
         with pytest.raises(FileNotFoundError, match="No local timestamped GRIB file found to upload"):
             dgd._upload(host="helmer.se", user="testuser", password="pwd")
+
+    def test_upload_cleans_up_remote_files_keeps_last_10(self, monkeypatch, tmp_path):
+        grib_file = tmp_path / "2026110212.grib2"
+        grib_file.write_bytes(b"NEW_GRIB_DATA")
+
+        timestamps = [
+            "2026110100", "2026110103", "2026110106", "2026110109",
+            "2026110112", "2026110115", "2026110118", "2026110121",
+            "2026110200", "2026110203", "2026110206", "2026110212",
+        ]
+
+        mock_ftp = MagicMock()
+        mock_ftp.__enter__.return_value = mock_ftp
+        mock_ftp.nlst.return_value = [f"{ts}.grib2" for ts in timestamps]
+        monkeypatch.setattr(dgd.ftplib, "FTP", MagicMock(return_value=mock_ftp))
+
+        dgd._upload(
+            str(grib_file),
+            host="helmer.se",
+            user="testuser",
+            password="testpassword",
+            remote_dir="grib",
+            keep=10,
+        )
+
+        assert mock_ftp.storbinary.call_args[0][0] == "STOR 2026110212.grib2"
+        assert mock_ftp.delete.call_args_list == [
+            call("2026110100.grib2"),
+            call("2026110103.grib2"),
+        ]
+
+    def test_upload_cleans_up_remote_files_with_custom_keep(self, monkeypatch, tmp_path):
+        grib_file = tmp_path / "2026110118.grib2"
+        grib_file.write_bytes(b"DATA")
+
+        timestamps = [
+            "2026110100", "2026110103", "2026110106", "2026110109",
+            "2026110112", "2026110115", "2026110118",
+        ]
+
+        mock_ftp = MagicMock()
+        mock_ftp.__enter__.return_value = mock_ftp
+        mock_ftp.nlst.return_value = [f"{ts}.grib2" for ts in timestamps]
+        monkeypatch.setattr(dgd.ftplib, "FTP", MagicMock(return_value=mock_ftp))
+
+        dgd._upload(
+            str(grib_file),
+            host="helmer.se",
+            user="testuser",
+            password="testpassword",
+            keep=5,
+        )
+
+        assert mock_ftp.delete.call_args_list == [
+            call("2026110100.grib2"),
+            call("2026110103.grib2"),
+        ]
+
+    def test_upload_with_keep_zero_disables_cleanup(self, monkeypatch, tmp_path):
+        grib_file = tmp_path / "2026110118.grib2"
+        grib_file.write_bytes(b"DATA")
+
+        mock_ftp = MagicMock()
+        mock_ftp.__enter__.return_value = mock_ftp
+        monkeypatch.setattr(dgd.ftplib, "FTP", MagicMock(return_value=mock_ftp))
+
+        dgd._upload(
+            str(grib_file),
+            host="helmer.se",
+            user="testuser",
+            password="testpassword",
+            keep=0,
+        )
+
+        mock_ftp.delete.assert_not_called()
+        mock_ftp.nlst.assert_not_called()
+
+    def test_upload_cleans_up_handles_remote_delete_error(self, monkeypatch, tmp_path, capsys):
+        grib_file = tmp_path / "2026110106.grib2"
+        grib_file.write_bytes(b"DATA")
+
+        mock_ftp = MagicMock()
+        mock_ftp.__enter__.return_value = mock_ftp
+        mock_ftp.nlst.return_value = ["2026110100.grib2", "2026110103.grib2", "2026110106.grib2"]
+        mock_ftp.delete.side_effect = ftplib.error_perm("550 Permission denied")
+        monkeypatch.setattr(dgd.ftplib, "FTP", MagicMock(return_value=mock_ftp))
+
+        dgd._upload(
+            str(grib_file),
+            host="helmer.se",
+            user="testuser",
+            password="testpassword",
+            keep=2,
+        )
+
+        out = capsys.readouterr().out
+        assert "Successfully uploaded 2026110106.grib2" in out
+        assert "Failed to remove remote file 2026110100.grib2" in out
 
 
 # ---------------------------------------------------------------------------
@@ -1051,6 +1230,7 @@ class TestCli:
                 password=None,
                 remote_dir="grib",
                 port=21,
+                keep=10,
             ),
         ]
 
@@ -1095,6 +1275,27 @@ class TestCli:
             password="mypass",
             remote_dir="custom/dir",
             port=2121,
+            keep=10,
+        )
+
+    def test_makefinalgrib_passes_keep_to_upload(self, monkeypatch):
+        upload = MagicMock()
+        monkeypatch.setattr(dgd, "_findlatest", MagicMock(return_value=datetime(2026, 9, 24, 12)))
+        monkeypatch.setattr(dgd, "_download", MagicMock())
+        monkeypatch.setattr(dgd, "_postprocess", MagicMock())
+        monkeypatch.setattr(dgd, "_upload", upload)
+
+        result = CliRunner().invoke(dgd.cli, ["makefinalgrib", "--keep", "5"])
+
+        assert result.exit_code == 0
+        upload.assert_called_once_with(
+            "2026092412.grib2",
+            host="helmer.se",
+            user=None,
+            password=None,
+            remote_dir="grib",
+            port=21,
+            keep=5,
         )
 
     def test_makefinalgrib_update_when_newer(self, monkeypatch):
@@ -1190,6 +1391,24 @@ class TestCli:
             password=None,
             remote_dir="grib",
             port=21,
+            keep=10,
+        )
+
+    def test_upload_command_keep_option(self, monkeypatch):
+        upload = MagicMock()
+        monkeypatch.setattr(dgd, "_upload", upload)
+
+        result = CliRunner().invoke(dgd.cli, ["upload", "--keep", "5"])
+
+        assert result.exit_code == 0
+        upload.assert_called_once_with(
+            None,
+            host="helmer.se",
+            user=None,
+            password=None,
+            remote_dir="grib",
+            port=21,
+            keep=5,
         )
 
     def test_upload_command_custom_options(self, monkeypatch):
@@ -1214,6 +1433,7 @@ class TestCli:
             password="pass1",
             remote_dir="weather",
             port=2121,
+            keep=10,
         )
 
     def test_upload_command_env_vars(self, monkeypatch):
@@ -1240,6 +1460,7 @@ class TestCli:
             password="envpassword",
             remote_dir="envgrib",
             port=2122,
+            keep=10,
         )
 
     def test_downloadftp_command_defaults(self, monkeypatch):

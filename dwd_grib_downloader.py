@@ -138,6 +138,48 @@ def cleanup_local_grib_files(directory: str = ".", keep: int = DEFAULT_KEEP_FILE
     return deleted
 
 
+def find_ftp_grib_files(ftp: ftplib.FTP) -> list[tuple[datetime, str]]:
+    """Find all timestamped GRIB files on FTP server (in current directory), sorted chronologically (oldest first)."""
+    try:
+        filenames = ftp.nlst()
+    except Exception:
+        return []
+    files: list[tuple[datetime, str]] = []
+    seen: set[str] = set()
+    for fn in filenames:
+        if not isinstance(fn, str):
+            continue
+        basename = os.path.basename(fn)
+        if basename in seen:
+            continue
+        dt = parse_grib_filename(basename)
+        if dt is not None:
+            seen.add(basename)
+            files.append((dt, basename))
+    files.sort(key=lambda item: (item[0], item[1]))
+    return files
+
+
+def cleanup_ftp_grib_files(ftp: ftplib.FTP, keep: int = DEFAULT_KEEP_FILES) -> list[str]:
+    """Keep only the latest `keep` timestamped GRIB files on FTP server (in current directory). Older files are deleted."""
+    if keep <= 0:
+        return []
+    files = find_ftp_grib_files(ftp)
+    if len(files) <= keep:
+        return []
+
+    to_delete = files[:-keep]
+    deleted = []
+    for _, filename in to_delete:
+        try:
+            ftp.delete(filename)
+            deleted.append(filename)
+            click.echo(f"Removed old remote GRIB file: {filename}")
+        except Exception as e:
+            click.echo(f"Failed to remove remote file {filename}: {e}")
+    return deleted
+
+
 def find_latest_local_grib(directory: str = ".") -> tuple[datetime, str] | None:
     """Find the most recent timestamped GRIB file in the given local directory."""
     if not os.path.isdir(directory):
@@ -336,6 +378,7 @@ def _upload(
     password: str | None = None,
     remote_dir: str = DEFAULT_FTP_DIR,
     port: int = DEFAULT_FTP_PORT,
+    keep: int = DEFAULT_KEEP_FILES,
 ) -> None:
     if "/" in host:
         host_part, _, dir_part = host.partition("/")
@@ -389,6 +432,8 @@ def _upload(
         with open(filepath, "rb") as f:
             ftp.storbinary(f"STOR {filename}", f)
         click.echo(f"✅ Successfully uploaded {filename} to ftp://{dest_display}")
+        if keep > 0:
+            cleanup_ftp_grib_files(ftp, keep=keep)
 
 
 def _download_ftp(
@@ -527,7 +572,7 @@ def ftp_options(f):
 @cli.command()
 @click.option('--skip-upload', is_flag=True, default=False, help='Skip FTP upload')
 @click.option('--update', is_flag=True, default=False, help='Download and build only if there is a newer run cycle')
-@click.option('--keep', default=DEFAULT_KEEP_FILES, show_default=True, type=int, help='Number of latest local GRIB files to keep')
+@click.option('--keep', default=DEFAULT_KEEP_FILES, show_default=True, type=int, help='Number of latest local and FTP GRIB files to keep')
 @ftp_options
 def makefinalgrib(
     skip_upload: bool,
@@ -572,6 +617,7 @@ def makefinalgrib(
             password=ftp_password,
             remote_dir=ftp_dir,
             port=ftp_port,
+            keep=keep,
         )
     if keep > 0:
         cleanup_local_grib_files(".", keep=keep)
@@ -579,8 +625,17 @@ def makefinalgrib(
 
 @cli.command()
 @click.option('--file', 'filepath', default=None, help='GRIB file to upload')
+@click.option('--keep', default=DEFAULT_KEEP_FILES, show_default=True, type=int, help='Number of latest GRIB files to keep on FTP server')
 @ftp_options
-def upload(filepath: str | None, ftp_host: str, ftp_user: str | None, ftp_password: str | None, ftp_dir: str, ftp_port: int):
+def upload(
+    filepath: str | None,
+    keep: int,
+    ftp_host: str,
+    ftp_user: str | None,
+    ftp_password: str | None,
+    ftp_dir: str,
+    ftp_port: int,
+):
     """Upload GRIB file to FTP server."""
     _upload(
         filepath,
@@ -589,6 +644,7 @@ def upload(filepath: str | None, ftp_host: str, ftp_user: str | None, ftp_passwo
         password=ftp_password,
         remote_dir=ftp_dir,
         port=ftp_port,
+        keep=keep,
     )
 
 

@@ -49,8 +49,8 @@ python3 dwd_grib_downloader.py cleanup
 4. =cdo sellonlatbox,9,17,54,58 final.grib2 ../YYYYMMDDHH.grib2=
    (lon 9-17, lat 54-58, southern Sweden)
 5. Deletes the intermediate =*.grib2= files
-6. Uploads =./YYYYMMDDHH.grib2= to FTP server =helmer.se/grib= (skip with =--skip-upload=)
-7. Keeps only the last 10 GRIB files, deleting older ones (configurable with =--keep=)
+6. Uploads =./YYYYMMDDHH.grib2= to FTP server =helmer.se/grib= (skip with =--skip-upload=), keeping only the last 10 files on the FTP server (configurable with =--keep=)
+7. Keeps only the last 10 local GRIB files, deleting older ones (configurable with =--keep=)
 
 The result is =./YYYYMMDDHH.grib2= (e.g. =./2026110112.grib2=).
 
@@ -73,7 +73,7 @@ FTP upload and download default to =helmer.se/grib= port 21. Credentials can be 
   - =--ftp-port=
   - =--skip-upload= (on =makefinalgrib=)
   - =--update= (on =makefinalgrib= and =downloadftp=, only download if a newer run cycle exists)
-  - =--keep= (on =makefinalgrib=, =downloadftp=, and =cleanup=, number of latest GRIB files to keep, default: =10=, set to =0= to disable)
+  - =--keep= (on =makefinalgrib=, =upload=, =downloadftp=, and =cleanup=, number of latest GRIB files to keep, default: =10=, set to =0= to disable)
   - =--file= (on =upload= and =downloadftp=)
   - =--remote-file= (on =downloadftp=)
 
