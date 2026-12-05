@@ -5,7 +5,8 @@ import ftplib
 import netrc
 import os
 import re
-import shlex
+import shutil
+import tarfile
 import time
 import requests
 from requests.adapters import HTTPAdapter
@@ -14,15 +15,19 @@ from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse
 
 RUN_CYCLES = [0, 3, 6, 9, 12, 15, 18, 21]
-BASE_URL = "https://opendata.dwd.de/weather/nwp/icon-d2/grib/"
+BASE_URL = "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p/"
 SINGLE_FIELDS = ["u_10m", "v_10m", "vmax_10m", "tot_prec", "t_2m", "cape_ml", "h_snow", "pmsl", "clct"]
-FILE_PREFIX = "icon-d2_germany_regular-lat-lon_single-level"
-FILE_SUFFIX = "grib2.bz2"
+FILE_PREFIX = "PT"
+FILE_SUFFIX = "grib2"
 OUTPUT_FOLDER = "./downloaded_files"
 DEFAULT_FTP_HOST = "helmer.se"
 DEFAULT_FTP_DIR = "grib"
 DEFAULT_FTP_PORT = 21
 DEFAULT_KEEP_FILES = 10
+GRID_DIR = "./grid"
+GRID_URL = "https://opendata.dwd.de/weather/lib/cdo/ICON_D2_002_EASY.tar.bz2"
+TARGET_GRID_FILENAME = "target_grid_icon_d2_002.txt"
+WEIGHTS_FILENAME = "weights_icon_d2_002.nc"
 
 DEFAULT_TIMEOUT = (10, 60)
 USER_AGENT = "dwd-grib-downloader/1.0 (https://opendata.dwd.de; weather data ingest)"
@@ -191,7 +196,7 @@ def find_latest_local_grib(directory: str = ".") -> tuple[datetime, str] | None:
     return find_latest_grib_file(filenames)
 
 
-def _download_files_with_prefix(url, prefix, suffix, output_folder, session=None):
+def _download_files_with_prefix(url, prefix, suffix, output_folder, session=None, tag=None):
     # Ensure the output directory exists
     os.makedirs(output_folder, exist_ok=True)
 
@@ -210,8 +215,8 @@ def _download_files_with_prefix(url, prefix, suffix, output_folder, session=None
 
     download_count = 0
 
-    for tag in links:
-        href = tag["href"]
+    for link_tag in links:
+        href = link_tag["href"]
 
         # Extract just the filename from the link path to check the prefix
         filename = os.path.basename(urlparse(href).path)
@@ -220,14 +225,16 @@ def _download_files_with_prefix(url, prefix, suffix, output_folder, session=None
         if filename.startswith(prefix) and filename.endswith(suffix):
             # Construct the absolute URL if the href is relative
             file_url = urljoin(url, href)
-            local_file_path = os.path.join(output_folder, filename)
+            name, ext = os.path.splitext(filename)
+            local_filename = f"{name}_{tag}{ext}" if tag else filename
+            local_file_path = os.path.join(output_folder, local_filename)
 
             if os.path.exists(local_file_path) and os.path.getsize(local_file_path) > 0:
-                print(f"File {filename} already exists, skipping...")
+                print(f"File {local_filename} already exists, skipping...")
                 download_count += 1
                 continue
 
-            click.echo(f"\rDownloading: {filename}...", nl=False)
+            click.echo(f"\rDownloading: {local_filename}...", nl=False)
             temp_file_path = f"{local_file_path}.tmp"
             for attempt in range(1, MAX_FILE_RETRIES + 1):
                 try:
@@ -246,45 +253,68 @@ def _download_files_with_prefix(url, prefix, suffix, output_folder, session=None
                     if attempt < MAX_FILE_RETRIES:
                         time.sleep(FILE_RETRY_BACKOFF * attempt)
                     else:
-                        print(f"Failed to download {filename}: {e}")
+                        print(f"Failed to download {local_filename}: {e}")
 
     print(f"\n✅ Task completed! Downloaded {download_count} file(s) to '{output_folder}'.")
 
 
-def _uncompress_files(output_folder: str = OUTPUT_FOLDER) -> None:
-    if not os.path.isdir(output_folder):
-        click.echo("No .bz2 files found to uncompress.")
-        return
-    bz2_files = sorted(
-        [
-            f
-            for f in os.listdir(output_folder)
-            if f.endswith(".bz2") and os.path.isfile(os.path.join(output_folder, f))
-        ]
-    )
-    total = len(bz2_files)
-    if total == 0:
-        click.echo("No .bz2 files found to uncompress.")
-        return
-    for i, filename in enumerate(bz2_files, 1):
-        click.echo(f"\rUncompressing files: {i}/{total}...", nl=False)
-        run_command(f"bunzip2 {shlex.quote(filename)}", cwd=output_folder)
-    click.echo()
+def ensure_icon_d2_grid_files(grid_dir: str = GRID_DIR, session: requests.Session | None = None) -> tuple[str, str]:
+    """Ensure ICON-D2 target grid and interpolation weights exist locally, downloading if necessary."""
+    target_grid_path = os.path.join(grid_dir, TARGET_GRID_FILENAME)
+    weights_path = os.path.join(grid_dir, WEIGHTS_FILENAME)
+    if os.path.isfile(target_grid_path) and os.path.isfile(weights_path):
+        return os.path.abspath(target_grid_path), os.path.abspath(weights_path)
+
+    os.makedirs(grid_dir, exist_ok=True)
+    click.echo(f"Downloading ICON-D2 interpolation grid and weights from {GRID_URL}...")
+    temp_archive = os.path.join(grid_dir, "ICON_D2_002_EASY.tar.bz2.tmp")
+    try:
+        response = _http_get(GRID_URL, session=session, stream=True)
+        response.raise_for_status()
+        with open(temp_archive, "wb") as f:
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+
+        with tarfile.open(temp_archive, "r:*") as tar:
+            for member in tar.getmembers():
+                basename = os.path.basename(member.name)
+                if basename in (TARGET_GRID_FILENAME, WEIGHTS_FILENAME):
+                    f_in = tar.extractfile(member)
+                    if f_in:
+                        out_path = os.path.join(grid_dir, basename)
+                        with open(out_path, "wb") as f_out:
+                            shutil.copyfileobj(f_in, f_out)
+    finally:
+        if os.path.exists(temp_archive):
+            os.remove(temp_archive)
+
+    if not (os.path.isfile(target_grid_path) and os.path.isfile(weights_path)):
+        raise FileNotFoundError(f"Failed to extract {TARGET_GRID_FILENAME} and {WEIGHTS_FILENAME} into {grid_dir}")
+
+    click.echo("✅ Grid and interpolation weights ready.")
+    return os.path.abspath(target_grid_path), os.path.abspath(weights_path)
 
 
-def _postprocess(output_file: str, output_folder: str | None = None) -> str:
+def _postprocess(output_file: str, output_folder: str | None = None, grid_dir: str = GRID_DIR) -> str:
     if output_folder is None:
         output_folder = OUTPUT_FOLDER
     filename = os.path.basename(output_file)
-    _uncompress_files(output_folder)
-    click.echo("Done. Merging all gribfiles into one ...")
-    run_command("cdo merge *.grib2 combined.grib2", cwd=output_folder)
-    click.echo("Done. Cleaning time series ...")
-    run_command("cdo select,minute=0 combined.grib2 final.grib2", cwd=output_folder)
+    target_grid_path, weights_path = ensure_icon_d2_grid_files(grid_dir)
+    click.echo("Merging all gribfiles into one ...")
+    for sf in SINGLE_FIELDS:
+        run_command(
+            f"cdo -O select,minute=0 [ -mergetime {FILE_PREFIX}*_{sf}.{FILE_SUFFIX} ] field_{sf}.tmp.grib2",
+            cwd=output_folder,
+        )
+    run_command("cdo -O merge field_*.tmp.grib2 combined.grib2", cwd=output_folder)
     click.echo("Done. Separate file for southern Sweden ...")
-    run_command(f"cdo sellonlatbox,9,17,54,58 final.grib2 ../{filename}", cwd=output_folder)
+    run_command(
+        f"cdo -O sellonlatbox,9,17,54,58 -remap,{target_grid_path},{weights_path} combined.grib2 ../{filename}",
+        cwd=output_folder,
+    )
     click.echo("Done. Deleting all intermediate files ...")
-    run_command("rm *.grib2", cwd=output_folder)
+    run_command("rm -f *.grib2", cwd=output_folder)
     click.echo("\n✅DONE")
     return filename
 
@@ -299,9 +329,11 @@ def run_cycle_is_up_to_date(run_cycle_date: datetime) -> bool:
     Otherwise, it is not ready and it will return False.
     """
 
+    run_cycle_iso = run_cycle_date.strftime("%Y-%m-%dT%H:00")
     run_cycle_str = str(run_cycle_date.hour).zfill(2)
+    final_step = f"{FILE_PREFIX}048H00M.{FILE_SUFFIX}"
     for sf in SINGLE_FIELDS:
-        url = f"{BASE_URL}{run_cycle_str}/{sf}/"
+        url = f"{BASE_URL}{sf.upper()}/r/{run_cycle_iso}/s/"
         try:
             response = _http_get(url)
             # Check if the page loaded successfully
@@ -314,22 +346,19 @@ def run_cycle_is_up_to_date(run_cycle_date: datetime) -> bool:
         soup = BeautifulSoup(response.text, "html.parser")
         links = soup.find_all("a", href=True)
 
-        # Check that all links are newer than run cycle timestamp
-        num_ok = 0
+        matching_files = []
         for tag in links:
             href = tag["href"]
             filename = os.path.basename(urlparse(href).path)
 
-            # Check if the file matches your prefix requirement
-            run_cycle_date_str = run_cycle_date.strftime("%Y%m%d%H")
             if filename.startswith(FILE_PREFIX) and filename.endswith(FILE_SUFFIX):
-                if run_cycle_date_str in filename:
-                    num_ok += 1
-                else:
-                    click.echo(f"Check failed for {run_cycle_date_str} and filename: {filename}")
-                    return False
-        if num_ok == 0:
+                matching_files.append(filename)
+
+        if not matching_files:
             click.echo(f"Check failed: no matching files found for {url}")
+            return False
+        if final_step not in matching_files:
+            click.echo(f"Check failed for {run_cycle_iso} and filename: {final_step}")
             return False
         click.echo(f"{url} {run_cycle_str} PASSED")
     return True
@@ -339,7 +368,7 @@ def _findlatest(max_steps: int = 8) -> datetime:
     h = now.hour
 
     run_cycle_hour = (h // 3) * 3
-    run_cycle_date = datetime(year=now.year, month=now.month, day=now.day, hour=run_cycle_hour)
+    run_cycle_date = datetime(year=now.year, month=now.month, day=now.day, hour=run_cycle_hour, tzinfo=now.tzinfo)
     steps = 0
     while not run_cycle_is_up_to_date(run_cycle_date):
         steps += 1
@@ -357,14 +386,21 @@ def findlatest():
 
 def _download(run_cycle_hour: int | datetime):
     if isinstance(run_cycle_hour, datetime):
-        run_cycle_hour = run_cycle_hour.hour
-    run_cycle_str = str(run_cycle_hour).zfill(2)
+        run_cycle_date = run_cycle_hour
+    else:
+        now = datetime.now(timezone.utc)
+        run_cycle_date = datetime(year=now.year, month=now.month, day=now.day, hour=run_cycle_hour, tzinfo=now.tzinfo)
+        if run_cycle_date > now:
+            run_cycle_date -= timedelta(days=1)
+    run_cycle_iso = run_cycle_date.strftime("%Y-%m-%dT%H:00")
     for sf in SINGLE_FIELDS:
         _download_files_with_prefix(
-            f"{BASE_URL}{run_cycle_str}/{sf}/",
+            f"{BASE_URL}{sf.upper()}/r/{run_cycle_iso}/s/",
             FILE_PREFIX,
             FILE_SUFFIX,
-            OUTPUT_FOLDER)
+            OUTPUT_FOLDER,
+            tag=sf,
+        )
 
 @cli.command()
 @click.option('--run_cycle_hour', type=int, help='Run cycle hour')
@@ -607,7 +643,7 @@ def makefinalgrib(
                     cleanup_local_grib_files(".", keep=keep)
                 return
 
-    _download(run_cycle_hour)
+    _download(run_cycle_date)
     _postprocess(filename)
     if not skip_upload:
         _upload(

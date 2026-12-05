@@ -10,8 +10,8 @@ from click.testing import CliRunner
 import dwd_grib_downloader as dgd
 
 
-def _filename(run_cycle: str, step: str = "000", field: str = "t_2m") -> str:
-    return f"{dgd.FILE_PREFIX}_{run_cycle}_{step}_2d_{field}.{dgd.FILE_SUFFIX}"
+def _filename(run_cycle: str = "", step: str = "000", field: str = "t_2m") -> str:
+    return f"{dgd.FILE_PREFIX}{step}H00M.{dgd.FILE_SUFFIX}"
 
 
 def _index_html(*hrefs: str) -> str:
@@ -53,7 +53,7 @@ def _frozen_now(monkeypatch, now: datetime):
 # ---------------------------------------------------------------------------
 
 class TestDownloadFilesWithPrefix:
-    URL = "https://example.com/grib/12/t_2m/"
+    URL = "https://example.com/v1/m/icon-d2/p/T_2M/r/2026-09-24T12:00/s/"
 
     def test_downloads_only_matching_files(self, monkeypatch, tmp_path):
         match1 = _filename("2026092412", "000")
@@ -62,8 +62,8 @@ class TestDownloadFilesWithPrefix:
             "../",
             match1,
             match2,
-            "other-prefix_2026092412.grib2.bz2",  # wrong prefix
-            f"{dgd.FILE_PREFIX}_2026092412.grib2",  # wrong suffix
+            "other-prefix_000H00M.grib2",  # wrong prefix
+            f"{dgd.FILE_PREFIX}000H00M.txt",  # wrong suffix
         )
         responses = {
             self.URL: FakeResponse(text=index),
@@ -82,7 +82,7 @@ class TestDownloadFilesWithPrefix:
 
     def test_resolves_absolute_and_nested_hrefs(self, monkeypatch, tmp_path):
         name = _filename("2026092412")
-        href = f"/weather/nwp/icon-d2/grib/12/t_2m/{name}"
+        href = f"/weather/nwp/v1/m/icon-d2/p/T_2M/r/2026-09-24T12:00/s/{name}"
         requested = []
 
         def get(url, **kw):
@@ -183,6 +183,20 @@ class TestDownloadFilesWithPrefix:
         out = capsys.readouterr().out
         assert "Downloaded 1 file(s)" in out
 
+    def test_downloads_with_tag(self, monkeypatch, tmp_path):
+        match = _filename("2026092412", "000")
+        index = _index_html(match)
+        responses = {
+            self.URL: FakeResponse(text=index),
+            self.URL + match: FakeResponse(chunks=[b"tagged_data"]),
+        }
+        monkeypatch.setattr(dgd.requests, "get", lambda url, **kw: responses[url])
+
+        dgd._download_files_with_prefix(self.URL, dgd.FILE_PREFIX, dgd.FILE_SUFFIX, str(tmp_path), tag="u_10m")
+
+        expected_filename = "PT000H00M_u_10m.grib2"
+        assert (tmp_path / expected_filename).read_bytes() == b"tagged_data"
+
 
 # ---------------------------------------------------------------------------
 # HTTP Session and Retries
@@ -215,42 +229,43 @@ class TestRunCycleIsUpToDate:
         def get(url, **kw):
             requested.append(url)
             return FakeResponse(text=_index_html("../", _filename("2026092412", "000"),
-                                                 _filename("2026092412", "001")))
+                                                 _filename("2026092412", "048")))
 
         monkeypatch.setattr(dgd.requests, "get", get)
 
         assert dgd.run_cycle_is_up_to_date(self.RUN) is True
-        assert requested == [f"{dgd.BASE_URL}12/{sf}/" for sf in dgd.SINGLE_FIELDS]
+        assert requested == [f"{dgd.BASE_URL}{sf.upper()}/r/2026-09-24T12:00/s/" for sf in dgd.SINGLE_FIELDS]
 
     def test_hour_is_zero_padded_in_url(self, monkeypatch):
         requested = []
 
         def get(url, **kw):
             requested.append(url)
-            return FakeResponse(text=_index_html(_filename("2026092403")))
+            return FakeResponse(text=_index_html(_filename("2026092403", "000"),
+                                                 _filename("2026092403", "048")))
 
         monkeypatch.setattr(dgd.requests, "get", get)
 
         assert dgd.run_cycle_is_up_to_date(datetime(2026, 9, 24, 3)) is True
-        assert requested[0] == f"{dgd.BASE_URL}03/{dgd.SINGLE_FIELDS[0]}/"
+        assert requested[0] == f"{dgd.BASE_URL}{dgd.SINGLE_FIELDS[0].upper()}/r/2026-09-24T03:00/s/"
 
-    def test_stale_file_returns_false(self, monkeypatch):
-        index = _index_html(_filename("2026092412", "000"), _filename("2026092312", "001"))
+    def test_missing_final_step_returns_false(self, monkeypatch):
+        index = _index_html(_filename("2026092412", "000"))
         monkeypatch.setattr(dgd.requests, "get", lambda url, **kw: FakeResponse(text=index))
 
         assert dgd.run_cycle_is_up_to_date(self.RUN) is False
 
-    def test_stale_in_later_field_returns_false(self, monkeypatch):
-        fresh = FakeResponse(text=_index_html(_filename("2026092412")))
-        stale = FakeResponse(text=_index_html(_filename("2026092312")))
-        get = MagicMock(side_effect=[fresh, stale])
+    def test_missing_final_step_in_later_field_returns_false(self, monkeypatch):
+        fresh = FakeResponse(text=_index_html(_filename("2026092412", "000"), _filename("2026092412", "048")))
+        incomplete = FakeResponse(text=_index_html(_filename("2026092412", "000")))
+        get = MagicMock(side_effect=[fresh, incomplete])
         monkeypatch.setattr(dgd.requests, "get", get)
 
         assert dgd.run_cycle_is_up_to_date(self.RUN) is False
         assert get.call_count == 2
 
     def test_non_matching_files_are_ignored(self, monkeypatch):
-        index = _index_html(_filename("2026092412"), "unrelated_2020010100.grib2.bz2", "../")
+        index = _index_html(_filename("2026092412", "000"), _filename("2026092412", "048"), "unrelated_2020010100.txt", "../")
         monkeypatch.setattr(dgd.requests, "get", lambda url, **kw: FakeResponse(text=index))
 
         assert dgd.run_cycle_is_up_to_date(self.RUN) is True
@@ -536,91 +551,88 @@ def test_cleanup_ftp_grib_files_handles_delete_error(capsys):
 def test_download_fetches_every_single_field(monkeypatch):
     fetch = MagicMock()
     monkeypatch.setattr(dgd, "_download_files_with_prefix", fetch)
+    _frozen_now(monkeypatch, datetime(2026, 9, 24, 14, 0))
 
     dgd._download(6)
 
     assert fetch.call_args_list == [
-        call(f"{dgd.BASE_URL}06/{sf}/", dgd.FILE_PREFIX, dgd.FILE_SUFFIX, dgd.OUTPUT_FOLDER)
+        call(f"{dgd.BASE_URL}{sf.upper()}/r/2026-09-24T06:00/s/", dgd.FILE_PREFIX, dgd.FILE_SUFFIX, dgd.OUTPUT_FOLDER, tag=sf)
+        for sf in dgd.SINGLE_FIELDS
+    ]
+
+
+def test_download_with_datetime(monkeypatch):
+    fetch = MagicMock()
+    monkeypatch.setattr(dgd, "_download_files_with_prefix", fetch)
+
+    dgd._download(datetime(2026, 9, 24, 6))
+
+    assert fetch.call_args_list == [
+        call(f"{dgd.BASE_URL}{sf.upper()}/r/2026-09-24T06:00/s/", dgd.FILE_PREFIX, dgd.FILE_SUFFIX, dgd.OUTPUT_FOLDER, tag=sf)
         for sf in dgd.SINGLE_FIELDS
     ]
 
 
 def test_postprocess_runs_pipeline_in_order(monkeypatch, tmp_path):
-    (tmp_path / "b.bz2").touch()
-    (tmp_path / "a.bz2").touch()
     monkeypatch.setattr(dgd, "OUTPUT_FOLDER", str(tmp_path))
+    grid_mock = MagicMock(return_value=("/path/to/target_grid.txt", "/path/to/weights.nc"))
+    monkeypatch.setattr(dgd, "ensure_icon_d2_grid_files", grid_mock)
     run = MagicMock()
     monkeypatch.setattr(dgd, "run_command", run)
 
     dgd._postprocess("2026092412.grib2")
 
     cmds = [c.args[0] for c in run.call_args_list]
-    assert cmds == [
-        "bunzip2 a.bz2",
-        "bunzip2 b.bz2",
-        "cdo merge *.grib2 combined.grib2",
-        "cdo select,minute=0 combined.grib2 final.grib2",
-        "cdo sellonlatbox,9,17,54,58 final.grib2 ../2026092412.grib2",
-        "rm *.grib2",
+    expected_cmds = [
+        f"cdo -O select,minute=0 [ -mergetime {dgd.FILE_PREFIX}*_{sf}.{dgd.FILE_SUFFIX} ] field_{sf}.tmp.grib2"
+        for sf in dgd.SINGLE_FIELDS
+    ] + [
+        "cdo -O merge field_*.tmp.grib2 combined.grib2",
+        "cdo -O sellonlatbox,9,17,54,58 -remap,/path/to/target_grid.txt,/path/to/weights.nc combined.grib2 ../2026092412.grib2",
+        "rm -f *.grib2",
     ]
+    assert cmds == expected_cmds
     assert all(c.kwargs["cwd"] == str(tmp_path) for c in run.call_args_list)
 
 
-def test_uncompress_files_shows_running_counter(capsys, monkeypatch, tmp_path):
-    (tmp_path / "file2.bz2").touch()
-    (tmp_path / "file1.bz2").touch()
-    (tmp_path / "file3.bz2").touch()
-    (tmp_path / "ignored.txt").touch()
+def test_ensure_icon_d2_grid_files_existing(tmp_path):
+    grid_file = tmp_path / dgd.TARGET_GRID_FILENAME
+    weights_file = tmp_path / dgd.WEIGHTS_FILENAME
+    grid_file.write_text("grid_data")
+    weights_file.write_text("weights_data")
 
-    run = MagicMock()
-    monkeypatch.setattr(dgd, "run_command", run)
-
-    dgd._uncompress_files(str(tmp_path))
-
-    assert [c.args[0] for c in run.call_args_list] == [
-        "bunzip2 file1.bz2",
-        "bunzip2 file2.bz2",
-        "bunzip2 file3.bz2",
-    ]
-    assert all(c.kwargs["cwd"] == str(tmp_path) for c in run.call_args_list)
-
-    out = capsys.readouterr().out
-    assert "\rUncompressing files: 1/3..." in out
-    assert "\rUncompressing files: 2/3..." in out
-    assert "\rUncompressing files: 3/3..." in out
+    tg, w = dgd.ensure_icon_d2_grid_files(str(tmp_path))
+    assert tg == str(grid_file.resolve())
+    assert w == str(weights_file.resolve())
 
 
-def test_uncompress_files_no_files(capsys, monkeypatch, tmp_path):
-    run = MagicMock()
-    monkeypatch.setattr(dgd, "run_command", run)
+def test_ensure_icon_d2_grid_files_downloads_and_extracts(monkeypatch, tmp_path):
+    import io
+    import tarfile
 
-    dgd._uncompress_files(str(tmp_path))
+    archive_bytes = io.BytesIO()
+    with tarfile.open(fileobj=archive_bytes, mode="w:bz2") as tar:
+        t_data = b"GRID_CONTENT"
+        t_info = tarfile.TarInfo(name=f"ICON_D2_002_EASY/{dgd.TARGET_GRID_FILENAME}")
+        t_info.size = len(t_data)
+        tar.addfile(t_info, io.BytesIO(t_data))
 
-    run.assert_not_called()
-    assert "No .bz2 files found to uncompress." in capsys.readouterr().out
+        w_data = b"WEIGHTS_CONTENT"
+        w_info = tarfile.TarInfo(name=f"ICON_D2_002_EASY/{dgd.WEIGHTS_FILENAME}")
+        w_info.size = len(w_data)
+        tar.addfile(w_info, io.BytesIO(w_data))
 
+    archive_bytes.seek(0)
+    mock_resp = FakeResponse(chunks=[archive_bytes.getvalue()])
+    monkeypatch.setattr(dgd, "_http_get", lambda *a, **k: mock_resp)
 
-def test_uncompress_files_nonexistent_directory(capsys, monkeypatch, tmp_path):
-    run = MagicMock()
-    monkeypatch.setattr(dgd, "run_command", run)
+    dest_dir = tmp_path / "grid"
+    tg, w = dgd.ensure_icon_d2_grid_files(str(dest_dir))
 
-    dgd._uncompress_files(str(tmp_path / "nonexistent"))
-
-    run.assert_not_called()
-    assert "No .bz2 files found to uncompress." in capsys.readouterr().out
-
-
-def test_uncompress_files_quotes_filenames(monkeypatch, tmp_path):
-    (tmp_path / "file with spaces.bz2").touch()
-
-    run = MagicMock()
-    monkeypatch.setattr(dgd, "run_command", run)
-
-    dgd._uncompress_files(str(tmp_path))
-
-    assert [c.args[0] for c in run.call_args_list] == [
-        "bunzip2 'file with spaces.bz2'",
-    ]
+    assert os.path.exists(tg)
+    assert os.path.exists(w)
+    assert (dest_dir / dgd.TARGET_GRID_FILENAME).read_bytes() == b"GRID_CONTENT"
+    assert (dest_dir / dgd.WEIGHTS_FILENAME).read_bytes() == b"WEIGHTS_CONTENT"
 
 
 # ---------------------------------------------------------------------------
@@ -1221,7 +1233,7 @@ class TestCli:
         assert result.exit_code == 0
         assert order.mock_calls == [
             call._findlatest(),
-            call._download(18),
+            call._download(datetime(2026, 9, 24, 18)),
             call._postprocess("2026092418.grib2"),
             call._upload(
                 "2026092418.grib2",
@@ -1247,7 +1259,7 @@ class TestCli:
         assert result.exit_code == 0
         assert order.mock_calls == [
             call._findlatest(),
-            call._download(18),
+            call._download(datetime(2026, 9, 24, 18)),
             call._postprocess("2026092418.grib2"),
         ]
 

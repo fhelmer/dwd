@@ -4,13 +4,12 @@ Downloads the most recent complete ICON-D2 forecast run from DWD open
 data, merges the single-level fields into one GRIB file and cuts out
 southern Sweden.
 
-Source: https://opendata.dwd.de/weather/nwp/icon-d2/grib/
-Example: https://opendata.dwd.de/weather/nwp/icon-d2/grib/12/
+Source: https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p/
+Example: https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p/U_10M/r/2026-12-05T12:00/s/
 
 ** Requirements
 
 - Python 3 with =click=, =requests= and =beautifulsoup4=
-- =bunzip2=
 - =cdo= (Climate Data Operators)
 
 ** Usage
@@ -22,7 +21,7 @@ python3 dwd_grib_downloader.py findlatest
 # Download all fields for a given run cycle hour (0, 3, ..., 21)
 python3 dwd_grib_downloader.py download --run_cycle_hour 12
 
-# Find latest run, download, uncompress, merge, crop and upload to FTP
+# Find latest run, download, merge, crop and upload to FTP
 python3 dwd_grib_downloader.py makefinalgrib
 
 # Only build and download if there is a newer run cycle than existing local GRIB files
@@ -43,14 +42,12 @@ python3 dwd_grib_downloader.py cleanup
 
 =makefinalgrib= downloads into =./downloaded_files=, then:
 
-1. =bunzip2 *.bz2=
-2. =cdo merge *.grib2 combined.grib2=
-3. =cdo select,minute=0 combined.grib2 final.grib2=
-4. =cdo sellonlatbox,9,17,54,58 final.grib2 ../YYYYMMDDHH.grib2=
-   (lon 9-17, lat 54-58, southern Sweden)
-5. Deletes the intermediate =*.grib2= files
-6. Uploads =./YYYYMMDDHH.grib2= to FTP server =helmer.se/grib= (skip with =--skip-upload=), keeping only the last 10 files on the FTP server (configurable with =--keep=)
-7. Keeps only the last 10 local GRIB files, deleting older ones (configurable with =--keep=)
+1. Merges each field across time and filters to hourly steps (=cdo -O select,minute=0 [ -mergetime PT*_<FIELD>.grib2 ] field_<FIELD>.tmp.grib2=)
+2. Merges all fields into one file (=cdo -O merge field_*.tmp.grib2 combined.grib2=)
+3. Remaps the native ICON-D2 unstructured grid to 0.02° regular lat-lon using DWD interpolation weights and cuts out southern Sweden (=cdo -O sellonlatbox,9,17,54,58 -remap,<TARGET_GRID>,<WEIGHTS> combined.grib2 ../YYYYMMDDHH.grib2=)
+4. Deletes intermediate =*.grib2= files
+5. Uploads =./YYYYMMDDHH.grib2= to FTP server =helmer.se/grib= (skip with =--skip-upload=), keeping only the last 10 files on the FTP server (configurable with =--keep=)
+6. Keeps only the last 10 local GRIB files, deleting older ones (configurable with =--keep=)
 
 The result is =./YYYYMMDDHH.grib2= (e.g. =./2026110112.grib2=).
 
@@ -93,7 +90,7 @@ The =run_cron.sh= script is designed to be executed periodically by crontab:
 Features:
 - Changes working directory to the project root automatically.
 - Prefers the local virtual environment Python (=.venv/bin/python3=).
-- Ensures =PATH= includes common utility locations for tools like =cdo= and =bunzip2=.
+- Ensures =PATH= includes common utility locations for tools like =cdo=.
 - Automatically sources =.env= if present.
 - Uses =flock= to prevent concurrent overlapping cron executions.
 - Logs timestamps on execution start and finish.
@@ -139,10 +136,10 @@ So for 1800 forecast, it will be available around 2140
 (2h time difference with DST + 1:40)
 
 To find the latest complete run, the current hour is rounded down to the
-nearest run cycle. A run cycle is complete when every file in each
-field's directory has the run cycle timestamp (=YYYYMMDDHH=) in its
-name. If not, step back 3 hours (from 00 to 21 on the previous day) and
-check again.
+nearest run cycle. A run cycle is complete when all single-level field
+directories exist under =.../p/<FIELD>/r/<RUN_CYCLE>/s/= and the final
+forecast step (=PT048H00M.grib2=) is present. If not, step back 3 hours
+(from 00 to 21 on the previous day) and check again.
 
 ** Tests
 

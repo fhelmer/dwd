@@ -13,6 +13,8 @@ venv/
 
 # Downloaded and generated GRIB data
 downloaded_files/
+grid/
+*.nc
 *.grib2
 *.grib2.bz2
 
